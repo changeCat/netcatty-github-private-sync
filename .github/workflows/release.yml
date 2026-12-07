@@ -64,7 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="v$VERSION"
-          asset="dist/netcatty-github-private-sync-$VERSION.ncpkg"
+          asset="dist/netcatty-gist-sync-$VERSION.ncpkg"
           test -f "$asset"
           if git show-ref --verify --quiet "refs/tags/$tag"; then
             test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$GITHUB_SHA"

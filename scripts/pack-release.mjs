@@ -13,6 +13,7 @@ const directory = await mkdtemp(join(tmpdir(), 'netcatty-release-'));
 try {
   await writeFile(join(directory, 'netcatty.plugin.json'), JSON.stringify({ ...manifest, version }, null, 2) + '\n');
   await copyFile('src/plugin.mjs', join(directory, manifest.main.browser));
+  await copyFile('src/gist-git.mjs', join(directory, 'gist-git.mjs'));
   await copyFile('README.md', join(directory, 'README.md'));
   await mkdir('dist', { recursive: true });
   const output = resolve('dist', pkg.name + '-' + version + '.ncpkg');

@@ -1,9 +1,9 @@
 {
-  "name": "netcatty-github-private-sync",
-  "version": "1.0.0",
+  "name": "netcatty-gist-sync",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "Netcatty encrypted sync provider for private GitHub repositories",
+  "description": "Netcatty encrypted sync provider for GitHub Secret Gists",
   "license": "MIT",
   "engines": {
     "node": ">=22"

@@ -14,10 +14,11 @@ import plugin from "../src/plugin.mjs";
 const key = "netcatty-vault.json";
 const credential = { kind: "secret", id: "synthetic-reference-only", key: "sync-credential:token" };
 
-// GitHub HTTP and credential grants are simulated. All file trees, blobs,
-// commit objects, and compare-and-swap reference updates use a real Git repo.
+const gistId = "1".repeat(32);
+// Only the GitHub HTTP service is simulated. Push requests (including the
+// expected old reference, compressed pack and checksum) are processed by Git.
 function gitHub(t) {
-  const cwd = mkdtempSync(join(tmpdir(), "netcatty-plugin-test-"));
+  const cwd = mkdtempSync(join(tmpdir(), "netcatty-gist-test-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   function git(args, input) {
     return execFileSync("git", ["-c", "user.name=Sync Test", "-c", "user.email=test@example.invalid", ...args],
@@ -26,61 +27,45 @@ function gitHub(t) {
   const text = (args, input) => git(args, input).toString().trim();
   git(["init", "--bare", "-b", "main"]);
   const blob = text(["hash-object", "-w", "--stdin"], "untouched\n");
-  const root = text(["mktree"], "100644 blob " + blob + "\tREADME.md\n");
+  const root = text(["mktree"], "100644 blob " + blob + "\tnetcatty-init.txt\n");
   const first = text(["commit-tree", root, "-m", "initial"]);
   git(["update-ref", "refs/heads/main", first]);
-  const head = () => text(["rev-parse", "refs/heads/main"]);
-  const list = sha => text(["ls-tree", "-l", sha]).split("\n").filter(Boolean).map(line => {
-    const [, mode, type, sha, size, path] = /^(\d+) (\w+) ([a-f0-9]{40})\s+(-|\d+)\t(.+)$/.exec(line);
-    return { mode, type, sha, path, ...(size === "-" ? {} : { size: Number(size) }) };
-  });
-  const reply = (status, data) => ({ url: "", status, headers: {}, body: {
-    encoding: "base64", data: (Buffer.isBuffer(data) ? data : Buffer.from(JSON.stringify(data))).toString("base64")
-  } });
-  const server = { private: true, failNext: null, head, text };
+  const head = () => text(["rev-parse", "HEAD"]);
+  const reply = (status, data) => {
+    const bytes = Buffer.isBuffer(data) ? data : Buffer.from(JSON.stringify(data));
+    assert.ok(bytes.length <= 128 * 1024, "response exceeds host broker limit");
+    return { status, headers: {}, body: { encoding: "base64", data: bytes.toString("base64") } };
+  };
+  const server = { private: true, owner: 1, failPublish: false, head, text, pushes: 0 };
   server.request = async req => {
-    const base = "https://api.github.com/repos/demo/vault";
-    assert.ok(req.url.startsWith(base));
-    assert.equal(req.authorization.scheme, "Bearer");
-    const path = req.url.slice(base.length);
-    const method = req.method;
-    if (server.failNext === path) { server.failNext = null; return reply(503, {}); }
-    assert.ok(Buffer.byteLength(req.body?.data || "") < 128 * 1024);
-    const body = req.body ? JSON.parse(req.body.data) : {};
-    if (!path) return reply(200, { id: 123, private: server.private, full_name: "demo/vault", default_branch: "main" });
-    if (path === "/branches/main") return reply(200, { name: "main", commit: { sha: head(),
-      commit: { tree: { sha: text(["rev-parse", "HEAD^{tree}"]) } } } });
-    if (path.startsWith("/git/trees/")) {
-      const sha = path.split("/").pop();
-      return reply(200, { sha, truncated: false, tree: list(sha) });
-    }
-    if (path.startsWith("/git/blobs/")) {
-      assert.equal(req.headers.Accept, "application/vnd.github.raw+json");
-      return reply(200, git(["cat-file", "blob", path.split("/").pop()]));
-    }
-    if (path === "/git/blobs" && method === "POST") {
-      return reply(201, { sha: text(["hash-object", "-w", "--stdin"], Buffer.from(body.content, "base64")) });
-    }
-    if (path === "/git/trees" && method === "POST") {
-      const entries = new Map((body.base_tree ? list(body.base_tree) : []).map(e => [e.path, e]));
-      for (const e of body.tree) {
-        if (e.sha === null) assert.ok(entries.delete(e.path)); else entries.set(e.path, e);
+    const url = new URL(req.url);
+    if (url.origin === "https://api.github.com") {
+      assert.equal(req.authorization.scheme, "Bearer");
+      if (url.pathname === "/user") return reply(200, { id: 1, login: "demo" });
+      const [,, id, rev] = url.pathname.split("/");
+      assert.equal(id, gistId); assert.match(rev, /^[0-9a-f]{40}$/);
+      const files = {};
+      for (const filename of text(["ls-tree", "--name-only", rev]).split("\n")) {
+        const bytes = git(["show", rev + ":" + filename]);
+        files[filename] = { filename, size: bytes.length, content: bytes.toString(), truncated: false };
       }
-      const input = [...entries.values()].map(e => e.mode + " " + e.type + " " + e.sha + "\t" + e.path + "\n").join("");
-      return reply(201, { sha: text(["mktree"], input) });
+      return reply(200, { id, owner: { id: server.owner }, public: !server.private, files, truncated: false });
     }
-    if (path === "/git/commits" && method === "POST") {
-      return reply(201, { sha: text(["commit-tree", body.tree, "-p", body.parents[0], "-m", body.message]) });
+    assert.equal(url.origin, "https://gist.github.com");
+    assert.deepEqual(req.authorization, { scheme: "Basic", username: "demo" });
+    if (req.method === "GET") {
+      assert.equal(url.pathname + url.search, "/" + gistId + ".git/info/refs?service=git-receive-pack");
+      return reply(200, Buffer.concat([Buffer.from("001f# service=git-receive-pack\n0000"),
+        git(["receive-pack", "--stateless-rpc", "--advertise-refs", "."])]));
     }
-    if (path === "/git/refs/heads/main" && method === "PATCH") {
-      assert.equal(body.force, false);
-      if (head() === body.sha) return reply(200, {});
-      const parent = text(["rev-parse", body.sha + "^"]);
-      if (head() !== parent) return reply(422, {});
-      git(["update-ref", "refs/heads/main", body.sha, parent]);
-      return reply(200, {});
+    assert.equal(url.pathname, "/" + gistId + ".git/git-receive-pack");
+    const pack = Buffer.from(req.body.data, "base64");
+    assert.ok(pack.length <= 128 * 1024, "request exceeds host broker limit");
+    server.pushes++;
+    if (server.failPublish && server.pushes === server.failPublish) {
+      server.failPublish = false; return reply(503, {});
     }
-    return reply(404, {});
+    return reply(200, git(["receive-pack", "--stateless-rpc", "."], pack));
   };
   return server;
 }
@@ -93,18 +78,18 @@ function device(server) {
     providers: { register(id, kind, value) { assert.equal(kind, "sync"); handler = value; } },
     commands: { registerCommand(id, fn) { restore = fn; } },
     credentials: { async createLease(ref, { operationId }) {
-      assert.deepEqual(ref, credential); assert.equal(operationId, "network:https://api.github.com");
+      assert.deepEqual(ref, credential); assert.ok(["network:https://api.github.com", "network:https://gist.github.com"].includes(operationId));
       const lease = { kind: "secret-lease", id: randomBytes(16).toString("hex"), operationId, expiresAt: Date.now() + 30000 };
       leases.add(lease.id); return lease;
     } },
     network: { async request(req) {
-      assert.ok(leases.delete(req.credentialLease.id)); return server.request(req);
+      assert.ok(leases.delete(req.credentialLease.id)); assert.equal(req.credentialLease.operationId, "network:" + new URL(req.url).origin); return server.request(req);
     } },
     ui: { async quickPick(title, items) { choose.items = items; return items[choose.index]?.id; },
       async confirm() { await choose.beforeConfirm?.(); return choose.confirm; } }
   };
   plugin.activate(context);
-  const connect = (extra = {}) => handler.connect({ payload: { configuration: { repository: "demo/vault", ...extra }, credential } });
+  const connect = (extra = {}) => handler.connect({ payload: { configuration: { gistId, ...extra }, credential } });
   const write = (value, expectedRevision) => handler.writeObject({ payload: { key, expectedRevision,
     byteLength: Buffer.byteLength(value), encoding: "base64", data: Buffer.from(value).toString("base64") } });
   const read = () => handler.readObject({ payload: { key } });
@@ -121,7 +106,7 @@ test("two devices rotate three previous versions, cancel and restore", async t =
   assert.equal(b.choose.items.length, 3); assert.equal(server.head(), prior);
   b.choose.index = 2; b.choose.confirm = true; await b.restore();
   assert.equal(await a.value(), "two");
-  assert.equal(server.text(["show", "HEAD:README.md"]), "untouched");
+  assert.equal(server.text(["show", "HEAD:netcatty-init.txt"]), "untouched");
   b.choose.index = 0; await b.restore(); assert.equal(await a.value(), "five");
 });
 test("configurable retention, exact-byte retry and disconnect", async t => {
@@ -155,7 +140,7 @@ test("stale writes, concurrent updates, delete and restore are conditional", asy
   const current = (await b.read()).revision;
   assert.deepEqual(await b.handler.deleteObject({ payload: { key, expectedRevision: current } }), { deleted: true });
   assert.deepEqual(await a.read(), { found: false });
-  assert.equal(server.text(["show", "HEAD:README.md"]), "untouched");
+  assert.equal(server.text(["show", "HEAD:netcatty-init.txt"]), "untouched");
 });
 test("binary stream round trip, short input, failed commit and retry", async t => {
   const server = gitHub(t), a = device(server), b = device(server);
@@ -166,9 +151,12 @@ test("binary stream round trip, short input, failed commit and retry", async t =
     return a.handler.writeObject({ payload: { key, byteLength: bytes.length }, input: Promise.resolve({ read: async () => chunks.shift() ?? null }) });
   }
   await assert.rejects(streamWrite(true), /不完整/);
-  server.failNext = "/git/refs/heads/main"; await assert.rejects(streamWrite(false), /503/);
+  server.failPublish = server.pushes + 3;
+  const before = server.pushes; await assert.rejects(streamWrite(false), /503/);
   assert.equal(await b.value(), "original");
   await streamWrite(false);
+  // Two commits from the interrupted transfer were reused on retry.
+  assert.equal(server.pushes - before, Math.ceil(bytes.length / (48 * 1024)) + 2);
   const packets = []; let ended = false;
   const result = await b.handler.readObject({ payload: { key }, output: {
     async write(data) { packets.push(data); }, async end() { ended = true; }
@@ -176,13 +164,14 @@ test("binary stream round trip, short input, failed commit and retry", async t =
   assert.ok(ended); assert.equal(result.streamed, true); assert.deepEqual(Buffer.concat(packets), bytes);
   await assert.rejects(a.handler.writeObject({ payload: { key, byteLength: 2097153 } }), /2 MiB/);
 });
-test("reject public repositories, wrong credentials and an inaccessible branch", async t => {
+test("reject public Gists, wrong owner, wrong credentials and invalid Gist IDs", async t => {
   const server = gitHub(t), a = device(server);
-  server.private = false; await assert.rejects(a.connect(), /私有仓库/);
-  server.private = true; await assert.rejects(a.connect({ branch: "absent" }), /404/);
-  await assert.rejects(a.handler.connect({ payload: { configuration: { repository: "demo/vault" } } }), /token/);
+  server.private = false; await assert.rejects(a.connect(), /Secret Gist/);
+  server.private = true; server.owner = 2; await assert.rejects(a.connect(), /Secret Gist/); server.owner = 1;
+  await assert.rejects(a.connect({ gistId: "not-a-gist" }), /gistId/);
+  await assert.rejects(a.handler.connect({ payload: { configuration: { gistId } } }), /token/);
   await a.connect(); const head = server.head();
-  server.private = false; await assert.rejects(a.write("private only"), /私有仓库/);
+  server.private = false; await assert.rejects(a.write("private only"), /Secret Gist/);
   assert.equal(server.head(), head);
 });
 
@@ -192,7 +181,7 @@ test("Netcatty RPC activates the package and preserves sync results and conflict
   const { PluginRpcRouter } = require(join(upstream, "electron/plugins/rpcRouter.cjs"));
   const { startPluginRuntime } = await import(pathToFileURL(join(upstream, "electron/plugins/runtime/runtimePeer.mjs")));
   const server = gitHub(t), { context } = device(server);
-  const id = "io.github.netcatty-private-sync";
+  const id = "io.github.netcatty-gist-sync";
   const features = ["network.credential-lease", "host.interactions", "commands.interactive"];
   const { port1, port2 } = new MessageChannel();
   const host = new PluginRpcRouter({ pluginId: id, send: message => port1.postMessage(message),
@@ -209,7 +198,7 @@ test("Netcatty RPC activates the package and preserves sync results and conflict
   await host.request("plugin.activate", {});
   const invoke = (operation, payload) => host.request("provider.invoke", { providerId: id + ".storage",
     kind: "sync", operation, payload, requestId: "test-" + operation, deadlineMs: 10000 });
-  const connection = await invoke("connect", { configuration: { repository: "demo/vault" }, credential, operationId: "connect" });
+  const connection = await invoke("connect", { configuration: { gistId }, credential, operationId: "connect" });
   assert.equal(connection.status, "ok", JSON.stringify(connection));
   const payload = { key, byteLength: 3, data: "YWJj", encoding: "base64", expectedRevision: null, operationId: "write" };
   assert.equal((await invoke("writeObject", payload)).result.created, true);
