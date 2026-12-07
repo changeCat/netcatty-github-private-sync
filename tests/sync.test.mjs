@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -69,16 +69,19 @@ function gitHub(t) {
   };
   return server;
 }
-function device(server) {
-  let handler, restore;
+function device(server, storage = new Map(), settings = new Map()) {
+  let handler;
+  const commands = new Map();
   const choose = { index: 0, confirm: true, beforeConfirm: null, items: [] };
   const leases = new Set();
   const context = {
     subscriptions: { add() {} },
     providers: { register(id, kind, value) { assert.equal(kind, "sync"); handler = value; } },
-    commands: { registerCommand(id, fn) { restore = fn; } },
+    commands: { registerCommand(id, fn) { commands.set(id.split(".").at(-1), fn); } },
+    storage, settings,
     credentials: { async createLease(ref, { operationId }) {
-      assert.deepEqual(ref, credential); assert.ok(["network:https://api.github.com", "network:https://gist.github.com"].includes(operationId));
+      assert.deepEqual(ref, settings.get("io.github.netcatty-gist-sync.token") ?? credential);
+      assert.ok(["network:https://api.github.com", "network:https://gist.github.com"].includes(operationId));
       const lease = { kind: "secret-lease", id: randomBytes(16).toString("hex"), operationId, expiresAt: Date.now() + 30000 };
       leases.add(lease.id); return lease;
     } },
@@ -90,33 +93,36 @@ function device(server) {
   };
   plugin.activate(context);
   const connect = (extra = {}) => handler.connect({ payload: { configuration: { gistId, ...extra }, credential } });
-  const write = (value, expectedRevision) => handler.writeObject({ payload: { key, expectedRevision,
+  const write = async (value, expectedRevision) => handler.writeObject({ payload: { key,
+    expectedRevision: expectedRevision === undefined ? (await read()).revision ?? null : expectedRevision,
     byteLength: Buffer.byteLength(value), encoding: "base64", data: Buffer.from(value).toString("base64") } });
   const read = () => handler.readObject({ payload: { key } });
   const value = async () => Buffer.from((await read()).data, "base64").toString();
-  return { handler, restore, choose, connect, write, read, value, context };
+  return { handler, restore: commands.get("restore"), review: commands.get("review"), choose, connect, write, read, value, context };
 }
 test("two devices rotate three previous versions, cancel and restore", async t => {
   const server = gitHub(t), a = device(server), b = device(server);
   await a.connect(); await b.connect();
   assert.deepEqual(await b.read(), { found: false });
   for (const v of ["one", "two", "three", "four", "five"]) await a.write(v);
+  await b.review();
   assert.equal(await b.value(), "five");
   const prior = server.head(); b.choose.confirm = false; await b.restore();
   assert.equal(b.choose.items.length, 3); assert.equal(server.head(), prior);
   b.choose.index = 2; b.choose.confirm = true; await b.restore();
+  await a.review();
   assert.equal(await a.value(), "two");
   assert.equal(server.text(["show", "HEAD:netcatty-init.txt"]), "untouched");
-  b.choose.index = 0; await b.restore(); assert.equal(await a.value(), "five");
+  b.choose.index = 0; await b.restore(); await a.review(); assert.equal(await a.value(), "five");
 });
 test("configurable retention, exact-byte retry and disconnect", async t => {
   const server = gitHub(t), a = device(server);
   await assert.rejects(a.connect({ historyLimit: 31 }), /0 至 30/);
   await a.connect({ historyLimit: 1 });
   await a.write("A"); await a.write("B"); await a.write("C");
-  const b = device(server); await b.connect(); await b.write("D");
+  const b = device(server); await b.connect(); await b.review(); await b.write("D");
   b.choose.confirm = false; await b.restore(); assert.equal(b.choose.items.length, 1);
-  await a.write("C");
+  await a.review(); await a.write("C");
   const before = server.head(); await a.write("C"); assert.equal(server.head(), before);
   a.choose.confirm = false; await a.restore(); assert.equal(a.choose.items.length, 1);
   await a.connect({ historyLimit: 0 }); await a.write("C");
@@ -130,25 +136,28 @@ test("stale writes, concurrent updates, delete and restore are conditional", asy
   await a.connect(); await b.connect();
   const base = (await a.write("base", null)).revision;
   await assert.rejects(b.write("late", null), { code: "failed_precondition" });
+  await b.review();
   const races = await Promise.allSettled([a.write("a", base), b.write("b", base)]);
   assert.equal(races.filter(r => r.status === "fulfilled").length, 1);
   assert.equal(races.find(r => r.status === "rejected").reason.code, "failed_precondition");
+  await b.review();
   a.choose.beforeConfirm = () => b.write("during picker");
   await assert.rejects(a.restore(), { code: "failed_precondition" });
   assert.equal(await b.value(), "during picker");
   await assert.rejects(a.handler.deleteObject({ payload: { key, expectedRevision: base } }), /revision mismatch/);
   const current = (await b.read()).revision;
   assert.deepEqual(await b.handler.deleteObject({ payload: { key, expectedRevision: current } }), { deleted: true });
+  a.choose.beforeConfirm = null; await a.review();
   assert.deepEqual(await a.read(), { found: false });
   assert.equal(server.text(["show", "HEAD:netcatty-init.txt"]), "untouched");
 });
 test("binary stream round trip, short input, failed commit and retry", async t => {
   const server = gitHub(t), a = device(server), b = device(server);
-  await a.connect(); await b.connect(); await a.write("original");
+  await a.connect(); await b.connect(); const original = await a.write("original"); await b.review();
   const bytes = randomBytes(260000);
   function streamWrite(short) {
     const chunks = [bytes.subarray(0, 89001), bytes.subarray(89001, short ? -1 : undefined)];
-    return a.handler.writeObject({ payload: { key, byteLength: bytes.length }, input: Promise.resolve({ read: async () => chunks.shift() ?? null }) });
+    return a.handler.writeObject({ payload: { key, byteLength: bytes.length, expectedRevision: original.revision }, input: Promise.resolve({ read: async () => chunks.shift() ?? null }) });
   }
   await assert.rejects(streamWrite(true), /不完整/);
   server.failPublish = server.pushes + 3;
@@ -157,6 +166,7 @@ test("binary stream round trip, short input, failed commit and retry", async t =
   await streamWrite(false);
   // Two commits from the interrupted transfer were reused on retry.
   assert.equal(server.pushes - before, Math.ceil(bytes.length / (48 * 1024)) + 2);
+  await b.review();
   const packets = []; let ended = false;
   const result = await b.handler.readObject({ payload: { key }, output: {
     async write(data) { packets.push(data); }, async end() { ended = true; }
@@ -175,6 +185,49 @@ test("reject public Gists, wrong owner, wrong credentials and invalid Gist IDs",
   assert.equal(server.head(), head);
 });
 
+test("settings form connects using an opaque password reference and empty provider configuration", async t => {
+  const manifest = JSON.parse(readFileSync("src/netcatty.plugin.json", "utf8"));
+  const { secretSettingKey } = createRequire(import.meta.url)("../vendor/netcatty/electron/plugins/contributionService.cjs");
+  const [address, token, retention] = manifest.contributes.settings;
+  assert.deepEqual([address.control, token.control, retention.control], ["text", "password", "number"]);
+  assert.equal(token.secret, true);
+  assert.equal(retention.default, 3);
+  assert.ok(!manifest.contributes.providers[0].configurationSchema.required);
+  const ref = { ...credential, key: secretSettingKey(token.id, token.scope, "application") };
+  assert.ok(manifest.permissions.optional[0].resources.includes("secret:" + ref.key));
+  const settings = new Map([[address.id, "https://gist.github.com/example/" + gistId], [retention.id, 0]]);
+  const a = device(gitHub(t), new Map(), settings);
+  const connect = () => a.handler.connect({ payload: { configuration: {} } });
+  await assert.rejects(connect(), /插件设置中填写 GitHub 令牌/);
+  settings.set(token.id, ref);
+  await connect(); await a.write("first"); await a.write("next");
+  await assert.rejects(a.restore(), /没有可恢复/);
+});
+
+test("sequential offline edits require review across reconnects and restarts", async t => {
+  const server = gitHub(t), storage = new Map(), a = device(server);
+  let b = device(server, storage);
+  await a.connect(); await b.connect(); const base = await a.write("shared");
+  await b.review(); assert.equal(await b.value(), "shared"); b.handler.disconnect();
+  const newest = await a.write("A added a host", base.revision);
+  b = device(server, storage); await b.connect();
+  const prior = server.head();
+  await assert.rejects(b.read(), /同步已暂停/);
+  await assert.rejects(b.write("B edited offline", base.revision), /revision mismatch/);
+  await assert.rejects(b.write("B edited offline", newest.revision), /同步已暂停/);
+  b.choose.confirm = false; await b.review();
+  await assert.rejects(b.read(), /同步已暂停/); assert.equal(server.head(), prior);
+  b.choose.confirm = true;
+  b.choose.beforeConfirm = () => a.write("A changed again");
+  await assert.rejects(b.review(), /revision mismatch/);
+  await assert.rejects(b.read(), /同步已暂停/);
+  b.choose.beforeConfirm = null; await b.review();
+  assert.equal(await b.value(), "A changed again");
+  await assert.rejects(b.handler.writeObject({ payload: { key, data: "YQ==", byteLength: 1 } }), /已阻止覆盖/);
+  await b.write("host merged A and B"); await a.review();
+  assert.equal(await a.value(), "host merged A and B");
+});
+
 test("Netcatty RPC activates the package and preserves sync results and conflict codes", async t => {
   const upstream = resolve("vendor/netcatty");
   const require = createRequire(import.meta.url);
@@ -186,6 +239,9 @@ test("Netcatty RPC activates the package and preserves sync results and conflict
   const { port1, port2 } = new MessageChannel();
   const host = new PluginRpcRouter({ pluginId: id, send: message => port1.postMessage(message),
     handlers: {
+      "settings.get": () => ({ found: false }),
+      "storage.get": ({ key }) => context.storage.has(key) ? { found: true, value: context.storage.get(key) } : { found: false },
+      "storage.set": ({ key, value }) => { context.storage.set(key, value); return null; },
       "network.request": req => context.network.request(req),
       "credentials.createLease": req => context.credentials.createLease(req.secret, req)
     } });

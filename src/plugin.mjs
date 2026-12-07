@@ -17,6 +17,36 @@ const fail = message => { throw new PluginError("invalid_argument", message); };
 function key(payload) { if (payload.key !== KEY) fail("不支持的同步对象。"); }
 function reserve(expected, current) { if (expected !== undefined && expected !== current) conflict(); }
 function validLimit(n) { return Number.isInteger(n) && n >= 0 && n <= 30; }
+async function connectionOptions(context, payload) {
+  const address = await context.settings.get(ID + ".gistId");
+  if (typeof address === "string" && address.trim()) {
+    const credential = await context.settings.get(ID + ".token");
+    if (credential?.kind !== "secret") fail("请在 GitHub Gist 同步的插件设置中填写 GitHub 令牌。");
+    return { id: parseId(address), credential, limit: await context.settings.get(ID + ".historyLimit") };
+  }
+  if (!payload.configuration?.gistId) fail("请先打开「设置 → 插件 → GitHub Gist 同步」的设置齿轮，填写 Gist 地址和令牌。");
+  if (payload.credential?.kind !== "secret" || payload.credential.key !== "sync-credential:token") {
+    fail("请填写具有 gist 权限的 token。");
+  }
+  return { id: parseId(payload.configuration.gistId), credential: payload.credential, limit: payload.configuration.historyLimit };
+}
+function describeRevision(index) {
+  return index.current ? new Date(index.current.at).toLocaleString() + " · " + index.revision.slice(0, 8) : "空 Gist";
+}
+function baselineKey(session) { return "reviewed." + session.owner + "." + session.id; }
+async function checkBaseline(storage, session, index) {
+  const previous = await storage.get(baselineKey(session));
+  if ((previous ?? null) !== index.revision) {
+    throw new PluginError("failed_precondition", "云端版本与本机记录不同（" + describeRevision(index) +
+      "）。同步已暂停。请先选择同步策略，再在命令面板运行「GitHub Gist：查看并确认云端版本」。");
+  }
+}
+function requireWriteRevision(expected, index) {
+  reserve(expected, index.revision);
+  if (expected === undefined && index.current) {
+    throw new PluginError("failed_precondition", "请先读取最新云端版本再提交修改，已阻止覆盖。");
+  }
+}
 function parseId(value) {
   const match = /^(?:https:\/\/gist\.github\.com\/[a-z0-9-]+\/)?([0-9a-f]{32})\/?$/i.exec(String(value ?? "").trim());
   if (!match) fail("gistId 请填写 Secret Gist 的 ID 或完整链接。");
@@ -154,11 +184,10 @@ export default {
     }
     const handler = {
       async connect({ payload, cancellationToken }) {
-        const id = parseId(payload.configuration?.gistId), limit = payload.configuration.historyLimit;
+        const ticket = ++generation;
+        const { id, limit, credential } = await connectionOptions(context, payload);
         if (limit !== undefined && !validLimit(limit)) fail("historyLimit 须为 0 至 30 的整数。");
-        const credential = payload.credential;
-        if (credential?.kind !== "secret" || credential.key !== "sync-credential:token") fail("请填写具有 gist 权限的 token。");
-        const ticket = ++generation, session = { id, credential, limit };
+        const session = { id, credential, limit };
         const api = client(context, session, () => {
           if (generation !== ticket || cancellationToken?.isCancellationRequested) throw new PluginError("cancelled", "连接已取消。");
         });
@@ -175,8 +204,9 @@ export default {
       getCapabilities() { return { revisions: true, conditionalWrites: true, atomicReplacement: true, maxObjectBytes: MAX, maxObjects: 1 }; },
       async readObject({ payload, output, cancellationToken }) {
         key(payload);
-        const { api } = operation(cancellationToken);
+        const { api, session } = operation(cancellationToken);
         const { index } = await state(api);
+        await checkBaseline(context.storage, session, index);
         if (!index.current) return { found: false };
         const bytes = await readSnapshot(api, index.current);
         const result = { found: true, byteLength: bytes.length, revision: index.revision };
@@ -191,7 +221,8 @@ export default {
         const { api, session } = operation(invocation.cancellationToken);
         const bytes = await inputBytes(invocation);
         const s = await state(api);
-        reserve(invocation.payload.expectedRevision, s.index.revision);
+        requireWriteRevision(invocation.payload.expectedRevision, s.index);
+        await checkBaseline(context.storage, session, s.index);
         const checksum = await digest(bytes), limit = session.limit ?? s.index.limit;
         let tip = s.tip, current = s.index.current;
         if (current?.hash === checksum) {
@@ -202,18 +233,36 @@ export default {
           current = { hash: checksum, at: Date.now(), size: bytes.length, parts: staged.parts };
         }
         const revision = await publish(api, s, tip, current, limit, "Publish encrypted Netcatty snapshot");
+        await context.storage.set(baselineKey(session), revision);
         return { created: !s.index.current, revision };
       },
       async deleteObject({ payload, cancellationToken }) {
         key(payload);
-        const { api } = operation(cancellationToken), s = await state(api);
-        reserve(payload.expectedRevision, s.index.revision);
+        const { api, session } = operation(cancellationToken), s = await state(api);
+        requireWriteRevision(payload.expectedRevision, s.index);
+        await checkBaseline(context.storage, session, s.index);
         if (!s.index.current) return { deleted: false };
         await commitFiles(api.git, s.tip, { [INIT]: s.seed }, "Clear Netcatty snapshots");
+        await context.storage.delete(baselineKey(session));
         return { deleted: true };
       }
     };
     context.subscriptions.add(context.providers.register(ID + ".storage", "sync", handler));
+    context.subscriptions.add(context.commands.registerCommand(ID + ".review", async () => {
+      const { session, api } = operation();
+      const { index } = await state(api);
+      const label = describeRevision(index);
+      if (!await context.ui.confirm({
+        title: "确认本机可以同步此云端版本？",
+        message: session.account.name + "，云端版本：" + label +
+          "。若两台设备都改过配置，请在云同步中选「智能合并（不传播删除）」。确认后手动或自动同步可继续使用当前同步策略。",
+        confirmLabel: "允许同步此版本", cancelLabel: "暂缓同步"
+      })) return;
+      const latest = await state(api);
+      if (latest.index.revision !== index.revision) conflict();
+      await context.storage.set(baselineKey(session), index.revision);
+      return { confirmed: true };
+    }));
     context.subscriptions.add(context.commands.registerCommand(ID + ".restore", async () => {
       const { session, api } = operation(), s = await state(api);
       if (!s.index.history.length) fail("当前 Gist 还没有可恢复的历史版本。");
@@ -226,7 +275,8 @@ export default {
         confirmLabel: "恢复云端版本", cancelLabel: "取消" })) return;
       const old = currentIndex(await api.gist(version.rev)).current;
       if (!old || old.hash !== version.hash) fail("历史版本引用无效。");
-      await publish(api, s, s.tip, { ...old, at: Date.now() }, session.limit ?? s.index.limit, "Restore Netcatty snapshot");
+      const revision = await publish(api, s, s.tip, { ...old, at: Date.now() }, session.limit ?? s.index.limit, "Restore Netcatty snapshot");
+      await context.storage.set(baselineKey(session), revision);
       return { restored: true };
     }));
   }

@@ -21,7 +21,7 @@ const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, "0")).joi
 const sha1 = async bytes => new Uint8Array(await crypto.subtle.digest("SHA-1", bytes));
 export const digest = async bytes => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
 export function conflict() {
-  throw new PluginError("failed_precondition", "revision mismatch：Gist 已更新，请重新同步。");
+  throw new PluginError("failed_precondition", "revision mismatch：云端版本已变更，已阻止覆盖。请在命令面板运行「GitHub Gist：查看并确认云端版本」，再重新同步。");
 }
 function packet(data) {
   return join([encode((data.length + 4).toString(16).padStart(4, "0")), data]);
