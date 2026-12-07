@@ -1,0 +1,3 @@
+[submodule "vendor/netcatty"]
+	path = vendor/netcatty
+	url = https://github.com/binaricat/Netcatty.git

@@ -1,0 +1,47 @@
+{
+  "manifestVersion": 1,
+  "id": "io.github.netcatty-private-sync",
+  "name": "netcatty-private-sync",
+  "displayName": "GitHub 私有仓库同步",
+  "description": "使用 GitHub 私有仓库存储 Netcatty 加密数据，并从保留的历史版本恢复。",
+  "publisher": "community",
+  "version": "1.0.0",
+  "license": "MIT",
+  "engines": { "netcatty": ">=0.0.0", "api": ">=0.1.0-internal.1 <0.2.0" },
+  "main": { "browser": "plugin.mjs" },
+  "features": { "required": ["network.credential-lease", "host.interactions", "commands.interactive"] },
+  "activationEvents": [
+    "onProvider:io.github.netcatty-private-sync.storage",
+    "onCommand:io.github.netcatty-private-sync.restore"
+  ],
+  "permissions": {
+    "required": [
+      "provider.sync", "commands", "menus", "ui.interact",
+      { "permission": "network", "resources": ["https://api.github.com"] }
+    ],
+    "optional": [{ "permission": "secrets", "resources": ["secret:sync-credential:token"] }]
+  },
+  "contributes": {
+    "providers": [{
+      "id": "io.github.netcatty-private-sync.storage",
+      "kind": "sync",
+      "label": "GitHub 私有仓库",
+      "description": "repository 填写 owner/repo，token 填写仓库令牌。historyLimit 默认为 3。",
+      "configurationSchema": {
+        "type": "object", "additionalProperties": false, "required": ["repository"],
+        "properties": {
+          "repository": { "type": "string", "minLength": 3, "maxLength": 180 },
+          "branch": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "token": { "type": "string", "minLength": 1 },
+          "historyLimit": { "type": "integer", "minimum": 0, "maximum": 30 }
+        }
+      }
+    }],
+    "commands": [{
+      "id": "io.github.netcatty-private-sync.restore",
+      "title": "GitHub 私有仓库：恢复历史版本",
+      "interactive": true
+    }],
+    "menus": [{ "command": "io.github.netcatty-private-sync.restore", "location": "commandPalette" }]
+  }
+}

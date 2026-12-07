@@ -1,0 +1,25 @@
+{
+  "name": "netcatty-github-private-sync",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Netcatty encrypted sync provider for private GitHub repositories",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "vendor/netcatty/packages/plugin-contract",
+    "vendor/netcatty/packages/plugin-cli"
+  ],
+  "devDependencies": {
+    "@netcatty/plugin-sdk": "file:vendor/netcatty/packages/plugin-sdk",
+    "@types/node": "^22",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "build": "npm run build --workspace @netcatty/plugin-contract && npm run build --workspace @netcatty/plugin-cli && tsc -p vendor/netcatty/packages/plugin-sdk/tsconfig.build.json && node --check src/plugin.mjs",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "pack:release": "npm run build && node scripts/pack-release.mjs"
+  }
+}

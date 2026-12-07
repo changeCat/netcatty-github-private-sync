@@ -1,0 +1,83 @@
+name: Build plugin
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-plugin-${{ github.ref }}
+  queue: max
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - name: Select package version
+        id: version
+        run: echo "version=$(node scripts/release-version.mjs)" >> "$GITHUB_OUTPUT"
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - name: Pack and validate
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: node scripts/pack-release.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netcatty-plugin
+          path: dist/*.ncpkg
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: netcatty-plugin
+          path: dist
+      - name: Publish tested package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          asset="dist/netcatty-github-private-sync-$VERSION.ncpkg"
+          test -f "$asset"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$GITHUB_SHA"
+          else
+            git push origin "$GITHUB_SHA:refs/tags/$tag"
+          fi
+          if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
+            if ! gh release view "$tag" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' | grep -Fxq "$(basename "$asset")"; then
+              gh release upload "$tag" "$asset" --clobber
+            fi
+            if [[ "$draft" == "true" ]]; then
+              gh release edit "$tag" --draft=false
+            fi
+          else
+            gh release create "$tag" "$asset" --verify-tag --generate-notes
+          fi
