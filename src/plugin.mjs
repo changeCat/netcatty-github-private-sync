@@ -275,6 +275,7 @@ export default {
         confirmLabel: "恢复云端版本", cancelLabel: "取消" })) return;
       const old = currentIndex(await api.gist(version.rev)).current;
       if (!old || old.hash !== version.hash) fail("历史版本引用无效。");
+      await readSnapshot(api, old);
       const revision = await publish(api, s, s.tip, { ...old, at: Date.now() }, session.limit ?? s.index.limit, "Restore Netcatty snapshot");
       await context.storage.set(baselineKey(session), revision);
       return { restored: true };

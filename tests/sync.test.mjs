@@ -228,6 +228,47 @@ test("sequential offline edits require review across reconnects and restarts", a
   assert.equal(await a.value(), "host merged A and B");
 });
 
+test("new or reinstalled device and a device returning after cloud deletion cannot overwrite silently", async t => {
+  const server = gitHub(t), a = device(server);
+  await a.connect(); const initial = await a.write("config A", null);
+  const b = device(server); await b.connect();
+  await assert.rejects(b.read(), /同步已暂停/);
+  await assert.rejects(b.write("fresh installation", initial.revision), /同步已暂停/);
+  await b.review(); assert.equal(await b.value(), "config A");
+  await a.handler.deleteObject({ payload: { key, expectedRevision: initial.revision } });
+  const afterDelete = server.head();
+  await assert.rejects(b.read(), /空 Gist/);
+  await assert.rejects(b.write("old local copy", null), /同步已暂停/);
+  assert.equal(server.head(), afterDelete);
+  await b.review(); assert.deepEqual(await b.read(), { found: false });
+});
+
+test("corrupt history cannot become current and failed or cancelled reads do not replace data", async t => {
+  const server = gitHub(t), a = device(server);
+  await a.connect(); await a.write("older"); await a.write("current");
+  const stable = server.head(), request = server.request;
+  server.request = async req => {
+    const reply = await request(req);
+    if (!req.url.includes("/gists/")) return reply;
+    const gist = JSON.parse(Buffer.from(reply.body.data, "base64"));
+    if (gist.files["netcatty-part.txt"]) {
+      const part = gist.files["netcatty-part.txt"];
+      const bytes = Buffer.from(part.content, "base64");
+      bytes[0] ^= 1;
+      part.content = bytes.toString("base64");
+      reply.body.data = Buffer.from(JSON.stringify(gist)).toString("base64");
+    }
+    return reply;
+  };
+  await assert.rejects(a.restore(), /快照校验失败/);
+  await assert.rejects(a.read(), /快照校验失败/);
+  server.request = request;
+  await assert.rejects(a.handler.readObject({ payload: { key }, cancellationToken: { isCancellationRequested: true } }),
+    { code: "cancelled" });
+  assert.equal(server.head(), stable);
+  assert.equal(await a.value(), "current");
+});
+
 test("Netcatty RPC activates the package and preserves sync results and conflict codes", async t => {
   const upstream = resolve("vendor/netcatty");
   const require = createRequire(import.meta.url);
